@@ -83,3 +83,69 @@ async def main():
 | 发布 `store` 抛普通异常 | 异常原样上抛，可与读超时区分；状态不变，旧值与在途读取的交付资格仍有效，后续同键读继续合并 |
 | 成功发布后旧 `load` 才返回旧值/异常 | 被代际（generation）丢弃，绝不交付给任何在等或后续的读者 |
 
+## 上游长连接的流水线调用（pipeline_client.py）
+
+`PipelineClient(connect, *, window, clock=..., wait_until=None)` 在**同一条长连接**上按调用到达顺序流水线地写请求：帧为四字节大端长度加正文（正文 0–65536 字节），响应按写入顺序返回且**帧内没有请求 ID**，客户端因此只按写入顺序配对响应。`window`（1–8）是从开始写入到收齐完整响应帧的在途请求上限；某个调用超时**不会**立即释放它在旧连接上占用的这一额度，所以迟到的半帧不会把后续响应错配给别人。实例同时最多打开一条连接（含尚在关闭的），同一方向调用不重叠。`await connect()` 每次返回新通道，通道提供 `await write(frame)`、`await read(limit)`、`await close()`；`read` 返回 `b''` 表示断开。
+
+- `await call(payload, *, replayable) -> bytes`：进入时读取 `current_deadline()`，排队、写入、收响应、断线重放都受**同一个**截止时刻约束（无 scope 亦可正常工作）。到达截止时刻的调用不会开始新的写入，也不会再交付响应。
+- `await aclose()`：先停止接受新调用，再关闭当前通道；可重复调用，返回后不再新建通道。关闭后新调用抛 `RuntimeError`。
+
+### 何时可以安全重试，何时必须先核对
+
+`replayable` 表示**调用方允许服务把同一请求执行两次**（例如幂等读、可重复的查询）。据此区分三类失败：
+
+| 异常 | 含义 | 调用方应做什么 |
+| --- | --- | --- |
+| `DeadlineExceeded` | 进入的截止时刻在任何写入前（或可重放请求重放前）到期，**没有写出去**（或已写出但属可重放且会自行重放） | 换新的预算后**可安全重试** |
+| `PipelineDisconnected` | 请求**从未送达**，或可重放请求两次写入均因断开失败 | 从未送达的不可重放命令也**可安全重试**；两次失败的可重放请求未超过“至多执行两次”的前提 |
+| `OutcomeUnknown(reason=...)` | **只针对不可重放命令**：它已经在某条连接上开始写入，而该连接在完整响应到达前结束（`reason="disconnect"`）或在写入途中到达截止时刻（`reason="deadline"`） | **不要盲目重试**：命令可能已在上游生效，先按业务键/幂等键**核对实际结果**，再决定 |
+
+断线自动恢复的规则：
+
+- EOF、读/写 I/O 失败、或收到超过 65536 的长度，都结束该连接这一轮的响应流；已经交付的调用保持原结果，旧连接上迟到的字节永远不会进入新连接。
+- 仍有效且**尚未开始写**的调用会在新连接重写，**即使是不可重放命令**。
+- 已在旧连接开始写入、未拿到完整响应的**不可重放**命令一律抛 `OutcomeUnknown`，不会自动重写。
+- 已开始写入的**可重放**请求若仍有效，会在新连接重放，整个调用**至多实际写入两次**（含客户端主动换连接引起的重放）；重放与原排队工作按到达顺序竞争新连接窗口；两次写入仍因断开失败则抛 `PipelineDisconnected`。
+- `connect` 抛普通 I/O 异常时，正等待该次连接的有效调用都收到 `PipelineDisconnected`，之后的新调用可另建连接。
+
+### 最小可运行示例
+
+```python
+import asyncio
+from deadline import DeadlineExceeded, deadline_scope
+from pipeline_client import OutcomeUnknown, PipelineClient
+
+async def main():
+    # connect() 每次返回一条新通道，需提供 write(frame)/read(limit)/close()。
+    client = PipelineClient(connect=my_connect, window=4)
+    try:
+        with deadline_scope(0.5):                 # 该请求的 500ms 预算
+            # 幂等读：允许服务执行两次，断线后客户端会自动重放一次。
+            value = await client.call(b"GET key", replayable=True)
+    except DeadlineExceeded:
+        ...                                        # 没有写出去（或已由客户端自行重放未成），可稍后重试
+    try:
+        with deadline_scope(0.5):
+            # 触发动作的命令：不允许执行两次。
+            await client.call(b"POST charge", replayable=False)
+    except OutcomeUnknown as exc:
+        # exc.reason 为 "disconnect" 或 "deadline"：命令可能已生效。
+        await reconcile_charge()                   # 先核对实际结果，切勿直接重发
+    finally:
+        await client.aclose()                      # 幂等；在所有 call 返回后调用
+```
+
+### 错误处理
+
+| 情形 | 行为 |
+| --- | --- |
+| 排队中到达截止时刻 | 抛 `DeadlineExceeded`，且绝不发起写入 |
+| 已写入的可重放请求到达截止时刻 | 抛 `DeadlineExceeded`；不再发起重放 |
+| 已开始写入的不可重放命令到达截止时刻 | 抛 `OutcomeUnknown(reason="deadline")`；先核对 |
+| 旧连接断开，命令已被写入 | 抛 `OutcomeUnknown(reason="disconnect")`；先核对 |
+| 旧连接断开，命令尚未写入 | 在新连接首次写入（不可重放也可），正常完成 |
+| 可重放请求两次写入都因断开失败 | 抛 `PipelineDisconnected` |
+| `connect` 抛普通 I/O 异常 | 等待中的调用抛 `PipelineDisconnected`；之后的调用另建连接 |
+| 调用返回后调用方调用 `aclose()` | 关闭当前通道；重复关闭允许；关闭后新调用抛 `RuntimeError` |
+
+
