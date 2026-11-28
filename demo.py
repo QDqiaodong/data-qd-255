@@ -6,6 +6,7 @@ from deadline_envelope import (
     deadline_scope_from_envelope,
     export_envelope,
 )
+from shared_reads import SharedReads
 
 
 class Clock:
@@ -68,9 +69,113 @@ def boundary_demo():
     assert downstream_actions == 0
 
 
+def shared_reads_demo():
+    import asyncio
+
+    class Clock:
+        """Controllable monotonic clock; time advances only when the demo says."""
+
+        def __init__(self):
+            self.now = 0.0
+            self._timers = []
+
+        def __call__(self):
+            return self.now
+
+        def advance(self, seconds):
+            self.now += seconds
+            due = [event for when, event in self._timers if when <= self.now]
+            self._timers = [(when, event) for when, event in self._timers
+                            if when > self.now]
+            for event in due:
+                event.set()
+
+        async def wait_until(self, when):
+            if when <= self.now:
+                return
+            event = asyncio.Event()
+            self._timers.append((when, event))
+            await event.wait()
+
+    class Origin:
+        """load snapshots first and blocks on a gate; store commits directly."""
+
+        def __init__(self):
+            self.values = {"feature.flag": b"off"}
+            self.gate = asyncio.Event()
+            self.loads = 0
+
+        async def load(self, key):
+            self.loads += 1
+            snapshot = self.values[key]  # snapshot taken before blocking
+            await self.gate.wait()       # may return long after a publish
+            return snapshot
+
+        async def store(self, key, value):
+            if value == b"reject":
+                raise RuntimeError("origin refused the write")  # not committed
+            self.values[key] = value
+
+    async def run():
+        clock = Clock()
+        origin = Origin()
+        reads = SharedReads(
+            origin.load, origin.store, max_loads=2,
+            clock=clock, wait_until=clock.wait_until)
+
+        async def drain(times=5):  # let tasks created mid-pass actually run
+            for _ in range(times):
+                await asyncio.sleep(0)
+
+        # Two concurrent readers merge onto one origin load.
+        async def reader(seconds):
+            try:
+                with deadline_scope(seconds, clock=clock):
+                    return await reads.read("feature.flag")
+            except DeadlineExceeded:
+                return DeadlineExceeded.__name__
+
+        slow = asyncio.ensure_future(reader(100))   # long budget
+        short = asyncio.ensure_future(reader(2))    # short budget, then expires
+        await drain()
+        assert origin.loads == 1 and not slow.done()
+
+        clock.advance(2)                            # only the short budget is due
+        await drain()
+        short_result = await short                  # its own deadline only
+        assert short_result == "DeadlineExceeded"
+        assert not slow.done() and origin.loads == 1
+
+        # Publish while the old load callback is still blocked at the origin.
+        await reads.replace("feature.flag", b"on")
+        assert await slow == b"on"                  # waiting reader gets new value
+        assert await reads.read("feature.flag") == b"on"
+
+        origin.gate.set()                           # late old snapshot now returns
+        await drain()
+        assert await reads.read("feature.flag") == b"on"  # never redelivered
+        assert origin.loads == 1
+
+        # A rejected publish changes nothing; reads keep merging on load #1.
+        try:
+            await reads.replace("feature.flag", b"reject")
+        except RuntimeError as exc:
+            rejected = type(exc).__name__
+        assert rejected == "RuntimeError"
+        assert await reads.read("feature.flag") == b"on"
+        assert origin.loads == 1
+
+        print(f"合并读取：并发读者只回源 {origin.loads} 次；短预算读者="
+              f"{short_result}；发布后在等/新读者均得 b'on'，迟到旧快照被丢弃；"
+              f"被拒发布={rejected} 且不改变状态")
+
+    asyncio.run(run())
+
+
 def main():
     local_demo()
     boundary_demo()
+    shared_reads_demo()
 
 
 if __name__ == "__main__":

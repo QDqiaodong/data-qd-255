@@ -36,3 +36,50 @@
 | `EnvelopeTransitError` | 耗时为负、非数值或非有限 |
 | `EnvelopeExhaustedError` | 扣除耗时后预算已耗尽（同时是 `DeadlineExceeded`），下游工作在启动前被拒绝 |
 | `NoActiveDeadlineError` | 无活动 scope 时导出 |
+
+## 热点配置合并读取（shared_reads.py）
+
+`SharedReads(load, store, *, max_loads, clock=..., wait_until=None)` 把同一配置键的并发读合并到一次在途回源，并把三件事严格分开：**读者自己的超时/取消只退出该读者的等待**（绝不取消别人、绝不停止回源）；**回源容量只在 `load` 回调自身退出时归还**（读者走光或失去交付资格都不会提前释放槽位）；**只有成功 `replace`（`store` 正常返回）才使旧配置失去交付资格**。每个实例服务同一事件循环；`load`/`store` 是调用方提供的异步适配器。
+
+- `read(key) -> bytes`：进入时继承当前 deadline scope（无 scope 也可正常读）。同键且仍可交付当前配置的在途读取被所有同时等待的读者共享；排队、等待共享结果、交付都受进入时的本地截止时间约束。到期抛 `DeadlineExceeded`，显式取消沿用 `asyncio` 语义，二者都只退出自己。已到期的读不会发起回源，只剩过期/取消读者的排队工作也不会再发起。共用 `load` 在**没有请求 deadline 的上下文**里运行，读者取消无法触及它。
+- `replace(key, value) -> None`：先 `await store(...)`。正常返回即确认已提交，随后该键旧配置立即失去交付资格——仍在等待的读者和之后到达的读者只能拿到这次或更新的成功发布值，即使旧 `load` 回调还在源站阻塞；迟到的旧快照/旧异常不会在之后的读里复活。`store` 抛出的普通异常表示确定未提交，原样上抛且不改任何状态，原在途读取的交付资格保持有效，失败后的同键读继续合并到同一次回源。写通道独立，读槽占满时发布仍能完成。
+- `max_loads` 取值 1–64，是任一时刻实际运行的 `load` 回调数硬上限；`clock` 与建立 scope 的单调时钟同一时间域（默认 `time.monotonic`）；可选异步 `wait_until(when)` 用于测试注入可控时钟，默认无需注入。
+
+### 最小可运行示例
+
+```python
+import asyncio
+from deadline import DeadlineExceeded, deadline_scope
+from shared_reads import SharedReads
+
+async def origin_load(key):          # 可能先取快照、很久之后才返回
+    return await fetch_from_origin(key)
+
+async def origin_store(key, value):  # 正常返回=已原样提交；抛异常=确定未提交
+    await commit_to_origin(key, value)
+
+async def handler(reads, key):
+    try:
+        with deadline_scope(0.5):    # 读者自己的 500ms 预算
+            return await reads.read(key)
+    except DeadlineExceeded:
+        return b"<fallback>"         # 只本读者超时；共享回源与其他读者不受影响
+
+async def main():
+    reads = SharedReads(origin_load, origin_store, max_loads=8)
+    value = await asyncio.gather(handler(reads, "feature.flag"),
+                                 handler(reads, "feature.flag"))  # 只回源一次
+    await reads.replace("feature.flag", b"on")                    # 独立写通道
+    print(await reads.read("feature.flag"))                       # b'on'
+```
+
+### 错误处理
+
+| 情形 | 行为 |
+| --- | --- |
+| 读者到达截止时刻 | 抛 `deadline.DeadlineExceeded`（`TimeoutError` 子类），仅结束该读者等待；回源槽位与其他读者不变 |
+| 读者被显式取消 | 抛 `asyncio.CancelledError`，沿用标准取消语义，同样只退出自己 |
+| 回源 `load` 抛普通异常 | 仍有资格的等待者都收到同一个源站异常；不缓存失败，下一次 `read` 重新尝试回源 |
+| 发布 `store` 抛普通异常 | 异常原样上抛，可与读超时区分；状态不变，旧值与在途读取的交付资格仍有效，后续同键读继续合并 |
+| 成功发布后旧 `load` 才返回旧值/异常 | 被代际（generation）丢弃，绝不交付给任何在等或后续的读者 |
+
