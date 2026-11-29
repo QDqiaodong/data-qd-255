@@ -149,3 +149,83 @@ async def main():
 | 调用返回后调用方调用 `aclose()` | 关闭当前通道；重复关闭允许；关闭后新调用抛 `RuntimeError` |
 
 
+## 指定代的受管执行（managed_execution.py）
+
+`Gateway(path, client)` 把"为执行键 `key` 开通一代"的管理意图按命令 ID 持久化在本地状态文件，再经调用方提供并管理生命周期的 `PipelineClient` 提交；`Source(run, *, before_admission=None)` 是上游入口，把每一代的有效性与实际作业的准入绑定。帧、deadline 与错误契约沿用 `pipeline_client` / `deadline`；请求与响应正文是 JSON（`"v": 1`），作业负载与结果（各 ≤ 4 KiB）以 base64 携带。`key`、`command_id`、`job_id` 为 1–64 字符 ASCII 标识。
+
+**网关**
+
+- `await activate(command_id, key) -> (status, generation)`：首次调用先把 `(command_id, key)` 持久记录，再发出**唯一一次**开通写入；同 ID 同键的并发调用或重开后的重复调用都指向同一意图。同 ID 改键抛 `CommandConflict`（零上游写入）。确认丢失（断线/`OutcomeUnknown`）时意图保持 `pending`，旧尝试绝不重发开通命令——之后只通过查询核对；想表达新意图请换新 `command_id`。
+- `await reconcile(command_id) -> (status, generation)`：查询上游按命令 ID 保存的权威结果，只有它能把意图定为 `applied`（携带代）或 `not_applied`；上游暂无记录、传输失败或本地没有可信结论时保持 `pending`，绝不把待核对判成未生效。终态是历史事实，撤销不会把 `applied` 改掉。未知本地 ID 抛 `KeyError`。
+- `await execute(command_id, job_id, payload) -> bytes`：只把作业提交到该命令开通的那一代。意图未生效时在任何作业提交前抛 `DependencyUnavailable`（`reason="pending"` 或 `"not_applied"`，零作业帧）；上游确认该代已撤销时抛 `DependencyUnavailable(reason="retired")`；提交后失去结果保留 `OutcomeUnknown`，绝不重发、也绝不因同键开了新代而换代提交。未知 ID 抛 `KeyError`。进入时 `deadline_scope` 的原截止约束整个调用，已到期不会发起新提交。
+
+**上游**
+
+- `await source.handle(body) -> bytes`：处理一条请求正文（开通/查询/作业），可在多条连接上并发调用。命令结果按命令 ID 永久保存供查询；一个键最多有一代处于开放或撤销等待，未完全退出前其它开通命令得到确定的 `not_applied`；同键新代与所有旧代可区分。
+- 准入机制：作业先过 `before_admission(key, generation, job_id)` 停点（此时未获任何执行资格，撤销不等它），随后在一个不让出事件循环的区段里检查"仍是开放的当代"并登记在册——`revoke` 的关闭也是同步动作，二者因此线性化：要么登记在先（撤销等它退出），要么看到已关闭（回 `retired`）。`run` 在独立任务里执行，资格只在 `run` 真正退出时归还；响应路径消失（通道断开）不会把作业算作已退出。
+- `await source.revoke(key, generation)`：立即停收未获准的工作（`is_open` 随即为 `False`），等已获准作业真正退出才返回，即使网关已断线或放弃等待；只作用于指定代，不影响同键后来的新代。`source.is_open(key, generation)` 同步查询。
+
+### 最小本地调用示例
+
+```python
+import asyncio, struct
+from deadline import deadline_scope
+from pipeline_client import OutcomeUnknown, PipelineClient
+from managed_execution import DependencyUnavailable, Gateway, Source
+
+async def run_job(key, generation, job_id, payload):   # 实际作业回调
+    return b"done:" + payload
+
+class Loopback:
+    """最小本地通道：每条连接按写入顺序返回响应（示例用串行处理）。"""
+    def __init__(self, source): self.source = source
+    async def connect(self): return _LoopbackChannel(self.source)
+
+class _LoopbackChannel:
+    def __init__(self, source):
+        self.source = source; self.buf = bytearray(); self.ready = asyncio.Event()
+    async def write(self, frame):
+        resp = await self.source.handle(frame[4:])      # 经过实际的 handle
+        self.buf += struct.pack(">I", len(resp)) + resp
+        self.ready.set()
+    async def read(self, limit):
+        while not self.buf:
+            self.ready.clear(); await self.ready.wait()
+        out = bytes(self.buf[:limit]); del self.buf[:limit]
+        return out
+    async def close(self): pass
+
+async def main():
+    source = Source(run_job)
+    client = PipelineClient(Loopback(source).connect, window=2)
+    gateway = Gateway("gateway-state.json", client)     # client 生命周期归调用方
+
+    with deadline_scope(5):
+        status, generation = await gateway.activate("open-1", "key-1")
+    # ("applied", 1)。若进程在收到确认前退出，用同一 path 重开后：
+    #   await gateway.reconcile("open-1")  ->  ("applied", 1)，且不会重发开通命令。
+
+    try:
+        with deadline_scope(5):
+            result = await gateway.execute("open-1", "job-1", b"payload")
+    finally:
+        await client.aclose()
+
+asyncio.run(main())
+```
+
+### 未知结果怎样核对
+
+- **管理命令**（开通）失去确认：不要重发，也不要改键。用同一 `command_id` 调 `reconcile`——上游按命令 ID 保存权威结果，重开网关后依然关联原命令；`("pending", None)` 表示尚无可信结论（上游没记录或传输失败），可稍后再核对，或换新 `command_id` 表达新意图。
+- **依赖作业**提交后失去结果：`execute` 抛出 `OutcomeUnknown`（语义同 `pipeline_client`）。作业可能有副作用，网关绝不重发；请按业务键在上游侧核对实际效果（例如对账/查询业务状态），管理记录只覆盖开通命令、不记录作业结果。
+
+### 旧代失效时调用方看到什么
+
+| 情形 | `execute` 的表现 |
+| --- | --- |
+| 意图仍待核对 | `DependencyUnavailable(reason="pending")`，任何作业提交之前 |
+| 开通确定未生效 | `DependencyUnavailable(reason="not_applied")`，任何作业提交之前 |
+| 该代已被撤销（含撤销进行中、旧命令撞上同键新代） | `DependencyUnavailable(reason="retired")`，作业未被接纳 |
+| 已提交后断线/到期，结果无法判定 | `OutcomeUnknown`（保留现有语义，不重发） |
+
+调用方看到 `retired` 后，若仍需要该执行键，应换**新的** `command_id` 重新 `activate` 开出新代，再用新命令提交作业；旧命令的作业永远绑定旧代，不会被换代提交。
